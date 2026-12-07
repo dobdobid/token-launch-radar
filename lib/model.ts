@@ -311,130 +311,212 @@ export function stepText(step: FarmStep): string {
   return s;
 }
 
-/** The first chain a protocol names, or a neutral phrase. */
-function chainOf(p: SnapshotProtocol): string {
-  return p.chains.length > 0 ? p.chains[0]! : 'its main chain';
-}
+/** Sizing for one farm position, from the protocol's own TVL: a bigger protocol takes a bigger ticket. */
+const POSITION_TIERS: Array<[number, number]> = [
+  [5_000_000_000, 250],
+  [1_000_000_000, 150],
+  [100_000_000, 100],
+  [0, 50],
+];
 
-/** How much capital one farm position needs, from the protocol's own TVL. */
-function capitalFor(p: SnapshotProtocol): number {
-  if (p.tvl_usd >= 5_000_000_000) return 250;
-  if (p.tvl_usd >= 1_000_000_000) return 150;
-  if (p.tvl_usd >= 100_000_000) return 100;
+/** The dollars one farm position puts in, from the tier the protocol's TVL lands in. */
+function positionSize(p: SnapshotProtocol): number {
+  for (const [floor, amount] of POSITION_TIERS) {
+    if (p.tvl_usd >= floor) return amount;
+  }
   return 50;
 }
 
-/** How long to hold, from the protocol's age: younger protocols get a longer qualifying window. */
-function holdDaysFor(age: number | null): number {
+/** The chain a plan is written around: the first the protocol names, or a fallback phrase. */
+function homeChain(p: SnapshotProtocol): string {
+  return p.chains.length > 0 ? p.chains[0]! : 'its main chain';
+}
+
+/** How many days the position must be held: the younger the protocol, the longer the window that proves the activity is real. */
+function qualifyingDays(age: number | null): number {
   if (age === null) return 30;
   if (age < 180) return 60;
   if (age < 365) return 45;
   return 30;
 }
 
-/** What one transaction costs on a chain, in whole US dollars, from the chain's own fee market. */
-function gasUsd(chain: string): number {
-  const table: Record<string, number> = {
-    Ethereum: 6, Solana: 0.01, Base: 0.2, Arbitrum: 0.2, Optimism: 0.2, 'zkSync Era': 0.2,
-    Linea: 0.2, Scroll: 0.2, Blast: 0.2, Mode: 0.2, Polygon: 0.05, BSC: 0.3, Binance: 0.3,
-    Avalanche: 0.5, Sui: 0.05, Aptos: 0.05, Sei: 0.05, 'Hyperliquid L1': 0.05, Monad: 0.05,
-    Bitcoin: 2, Plasma: 0.2, 'Robinhood Chain': 0.2, Fraxtal: 0.2, Berachain: 0.2, Unichain: 0.2,
-  };
-  return table[chain] ?? 2;
+/** What one transaction costs on each chain, in US dollars, from that chain's own fee market. */
+const CHAIN_FEES: Array<[string, number]> = [
+  ['Ethereum', 6],
+  ['Bitcoin', 2],
+  ['Avalanche', 0.5],
+  ['BSC', 0.3],
+  ['Binance', 0.3],
+  ['Base', 0.2],
+  ['Arbitrum', 0.2],
+  ['Optimism', 0.2],
+  ['zkSync Era', 0.2],
+  ['Linea', 0.2],
+  ['Scroll', 0.2],
+  ['Blast', 0.2],
+  ['Mode', 0.2],
+  ['Plasma', 0.2],
+  ['Robinhood Chain', 0.2],
+  ['Fraxtal', 0.2],
+  ['Berachain', 0.2],
+  ['Unichain', 0.2],
+  ['Polygon', 0.05],
+  ['Sui', 0.05],
+  ['Aptos', 0.05],
+  ['Sei', 0.05],
+  ['Hyperliquid L1', 0.05],
+  ['Monad', 0.05],
+  ['Solana', 0.01],
+];
+
+/** The fee for one transaction on a chain, in whole dollars; a chain the table never met costs $2. */
+function feeUsd(chain: string): number {
+  for (const [name, fee] of CHAIN_FEES) {
+    if (name === chain) return fee;
+  }
+  return 2;
 }
 
-/** A gas cost as words: cents stay cents, dollars stay dollars. */
-function gasText(chain: string): string {
-  const g = gasUsd(chain);
-  if (g < 0.1) return 'under $0.10 of gas';
-  if (g < 1) return `about $${g.toFixed(2)} of gas`;
-  return `about $${g} of gas`;
+/** A fee as words a reader can follow: cents stay cents, whole dollars stay dollars. */
+function feeWords(chain: string): string {
+  const fee = feeUsd(chain);
+  if (fee < 0.1) return 'under $0.10 in fees';
+  if (fee < 1) return `about $${fee.toFixed(2)} in fees`;
+  return `about $${fee} in fees`;
 }
 
-/** The category's one action, in the words a farmer can follow. */
-function actionFor(p: SnapshotProtocol, capital: number, chain: string): string {
+/** One category's pair of moves: the main action and the weekly one, both written for a farmer to follow. */
+interface CategoryMoves {
+  keys: string[];
+  act: (name: string, amount: number, chain: string) => string;
+  weekly: string;
+}
+
+/** The moves by category, in the order they are tried: the first table whose keys show up in the category wins. */
+const CATEGORY_MOVES: CategoryMoves[] = [
+  {
+    keys: ['lend', 'cdp', 'collateral'],
+    act: (name, amount, chain) => `Lend $${amount} of USDC through ${name} on ${chain} and leave the supply working.`,
+    weekly: 'Borrow a little against the supply, then pay it back before the week is out.',
+  },
+  {
+    keys: ['dex', 'yield', 'leveraged farm'],
+    act: (name, amount, chain) => `Add $${amount} of liquidity to the main ${name} pool on ${chain} and leave it earning.`,
+    weekly: 'Swap a small amount through the pool, then put it back into the position.',
+  },
+  {
+    keys: ['bridge'],
+    act: (name, amount, chain) => `Move $${amount} of USDC onto ${chain} with ${name}, then put the bridged funds to work in its app.`,
+    weekly: 'Bridge a small amount back or across again, so the route stays active.',
+  },
+  {
+    keys: ['staking', 'restak'],
+    act: (name, amount, chain) => `Stake $${amount} of the chain's staking asset through ${name} and hold on to the receipt.`,
+    weekly: 'Restake the rewards, or top up the stake by a small amount.',
+  },
+  {
+    keys: ['perpetual', 'derivative'],
+    act: (name, amount, chain) => `Put $${amount} of USDC down as margin on ${name} and open a single small hedge.`,
+    weekly: 'Close the hedge and open a fresh small one, leaving the margin where it is.',
+  },
+  {
+    keys: ['prediction'],
+    act: (name, amount, chain) => `Back a market on ${name} with $${amount} and let the position run.`,
+    weekly: 'Take one small market position and settle it before the week ends.',
+  },
+  {
+    keys: ['curator', 'allocator', 'risk'],
+    act: (name, amount, chain) => `Place $${amount} into a ${name} vault on ${chain} and keep the vault shares.`,
+    weekly: 'Add a small top-up to the vault, or vote on its newest proposal.',
+  },
+  {
+    keys: ['stable'],
+    act: (name, amount, chain) => `Mint or hold $${amount} of the stable asset through ${name} on ${chain}.`,
+    weekly: 'Mint a little more of the asset and keep it next to the main position.',
+  },
+  {
+    keys: ['rwa'],
+    act: (name, amount, chain) => `Mint $${amount} of the protocol's yield-bearing asset on ${chain} and hold it.`,
+    weekly: 'Mint a little more of the asset and keep it next to the main position.',
+  },
+  {
+    keys: ['insurance'],
+    act: (name, amount, chain) => `Buy $${amount} of cover from ${name} on ${chain} and keep the policy live.`,
+    weekly: 'Check the policy, and if a claim window opens, file it through the official page.',
+  },
+  {
+    keys: [],
+    act: (name, amount, chain) => `Put $${amount} of USDC into ${name} on ${chain} and leave the position open.`,
+    weekly: 'Do one qualifying action, like a deposit, a borrow, a swap or a vote.',
+  },
+];
+
+/** The moves for a protocol's category: the first table entry that matches, else the last one, which always matches. */
+function movesFor(p: SnapshotProtocol): CategoryMoves {
   const c = (p.category ?? '').toLowerCase();
-  const name = p.name;
-  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return `Supply $${capital} of USDC to ${name} on ${chain} and keep the position open.`;
-  if (c.includes('dex') || c.includes('yield') || c.includes('leveraged farm')) return `Provide $${capital} of liquidity to ${name}'s main pool on ${chain} and keep the position open.`;
-  if (c.includes('bridge')) return `Bridge $${capital} of USDC to ${chain} through ${name} and use the bridged funds in its app.`;
-  if (c.includes('staking') || c.includes('restak')) return `Stake $${capital} of the chain's staking asset through ${name} and keep the receipt.`;
-  if (c.includes('perpetual') || c.includes('derivative')) return `Deposit $${capital} of USDC as margin on ${name} and open one small hedge.`;
-  if (c.includes('prediction')) return `Fund $${capital} and place one market position on ${name}.`;
-  if (c.includes('curator') || c.includes('allocator') || c.includes('risk')) return `Deposit $${capital} into a ${name} vault on ${chain} and keep the shares.`;
-  if (c.includes('stable')) return `Mint or deposit $${capital} of the stable asset through ${name} on ${chain}.`;
-  if (c.includes('rwa')) return `Mint $${capital} of the protocol's yield asset on ${chain} and hold it.`;
-  if (c.includes('insurance')) return `Buy $${capital} of cover from ${name} on ${chain} and keep the policy.`;
-  return `Deposit $${capital} of USDC into ${name} on ${chain} and keep the position open.`;
-}
-
-/** The category's weekly qualifying action, so the plan is not the same sentence twice. */
-function weeklyFor(p: SnapshotProtocol): string {
-  const c = (p.category ?? '').toLowerCase();
-  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return 'Borrow a small amount against the supply, then repay it the same week.';
-  if (c.includes('dex') || c.includes('yield') || c.includes('leveraged farm')) return 'Swap a small amount through the pool, then add it back to the position.';
-  if (c.includes('perpetual') || c.includes('derivative')) return 'Open and close one small hedge, keeping the margin untouched.';
-  if (c.includes('prediction')) return 'Place one small market position and settle it before the week ends.';
-  if (c.includes('curator') || c.includes('allocator') || c.includes('risk')) return 'Top up the vault with a small deposit, or vote on its latest proposal.';
-  if (c.includes('rwa') || c.includes('stable')) return 'Mint a small amount of the asset, then hold it beside the main position.';
-  return 'Make one qualifying action, such as a deposit, a borrow, a swap or a vote.';
+  for (const moves of CATEGORY_MOVES) {
+    if (moves.keys.some((k) => c.includes(k))) return moves;
+  }
+  return CATEGORY_MOVES[CATEGORY_MOVES.length - 1]!;
 }
 
 /**
- * A protocol's farm plan: seven steps, each an action with a cost and a time. The plan is derived
- * from the protocol's own record (category, chains, TVL, age), never from a hand-written list of
- * names. Gas is priced on the chain the step runs on; a second chain, where the protocol runs on
- * more than one, gets its own smaller position, because activity there often counts separately.
+ * A protocol's farm plan: seven steps, each an action with a cost and a time. The plan is built
+ * from the protocol's own record alone (category, chains, TVL, age), never from a hand-written
+ * list of names. Fees are priced on the chain each step runs on, and a second chain, where the
+ * protocol runs on more than one, gets its own smaller position, because activity there often
+ * counts on its own.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
-  const chain = chainOf(p);
-  const capital = capitalFor(p);
-  const hold = holdDaysFor(age);
-  const action = actionFor(p, capital, chain);
+  const chain = homeChain(p);
+  const amount = positionSize(p);
+  const hold = qualifyingDays(age);
+  const moves = movesFor(p);
   const second = p.chains.length > 1 ? p.chains[1]! : null;
+  const small = Math.max(25, Math.round(amount / 4));
   const steps: FarmStep[] = [
     {
-      text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`,
-      cost: `under $3 of gas for the first transaction`,
+      text: `Start with a fresh wallet that only holds the funds you mean to farm, and store its seed phrase somewhere offline.`,
+      cost: `under $3 in fees for the first transaction`,
       time: '5 minutes',
     },
     {
-      text: action,
-      cost: `$${capital} of capital and ${gasText(chain)}`,
+      text: moves.act(p.name, amount, chain),
+      cost: `$${amount} of capital and ${feeWords(chain)}`,
       time: '15 minutes to set up',
     },
   ];
   if (second !== null) {
     steps.push({
-      text: `Repeat a smaller $${Math.max(25, Math.round(capital / 4))} position on ${second}, the protocol's second chain, so the activity is seen there too.`,
-      cost: `$${Math.max(25, Math.round(capital / 4))} of capital and ${gasText(second)}`,
+      text: `Open a smaller $${small} position on ${second}, the protocol's second chain, so the activity shows up there as well.`,
+      cost: `$${small} of capital and ${feeWords(second)}`,
       time: '10 minutes to set up',
     });
   } else {
     steps.push({
-      text: `Make a second qualifying action on ${chain}, such as a swap or a vote, so the wallet shows more than one interaction.`,
-      cost: gasText(chain),
+      text: `Do a second qualifying action on ${chain}, a swap or a vote, so the wallet shows more than a single interaction.`,
+      cost: feeWords(chain),
       time: '10 minutes',
     });
   }
   steps.push(
     {
-      text: `Once a week: ${weeklyFor(p)}`,
-      cost: `${gasText(chain)} a week`,
+      text: `Every week: ${moves.weekly}`,
+      cost: `${feeWords(chain)} a week`,
       time: '10 minutes a week',
     },
     {
-      text: `Hold the position for at least ${hold} days so the activity is counted in more than one snapshot.`,
-      cost: `the $${capital} stays in the position`,
+      text: `Leave the position open for at least ${hold} days, so the activity lands in more than one snapshot.`,
+      cost: `the $${amount} stays in the position`,
       time: `${hold} days`,
     },
     {
-      text: `Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.`,
+      text: `Before withdrawing, open the protocol's own points or rewards page and claim only through the link it publishes.`,
       cost: 'no fee to check, and never pay to claim',
       time: '10 minutes',
     },
     {
-      text: `Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.`,
+      text: `Keep a farm log with the wallet, the dates and every transaction, so the position can be repeated or unwound.`,
       cost: 'nothing but the log',
       time: '5 minutes',
     },

@@ -61,53 +61,91 @@
 
   // The farm plan is the same derivation main.ts writes to board.json: category, chains, TVL and age
   // decide the action, the capital, the hold and every cost and time. No name is special-cased.
-  function chainOf(p) { return p.chains && p.chains.length > 0 ? p.chains[0] : 'its main chain'; }
-  function capitalFor(p) {
-    if (p.tvl_usd >= 5e9) return 250;
-    if (p.tvl_usd >= 1e9) return 150;
-    if (p.tvl_usd >= 1e8) return 100;
+  // The table below is the page's copy of the model's plan: it must stay word-for-word the same
+  // as lib/model.ts, or the detail drawer would show a different plan than the board carries.
+  var POSITION_TIERS = [
+    [5000000000, 250],
+    [1000000000, 150],
+    [100000000, 100],
+    [0, 50]
+  ];
+  function positionSize(p) {
+    for (var i = 0; i < POSITION_TIERS.length; i++) {
+      if (p.tvl_usd >= POSITION_TIERS[i][0]) return POSITION_TIERS[i][1];
+    }
     return 50;
   }
-  function holdDaysFor(age) {
+  function homeChain(p) { return p.chains && p.chains.length > 0 ? p.chains[0] : 'its main chain'; }
+  function qualifyingDays(age) {
     if (age === null || age === undefined) return 30;
     if (age < 180) return 60;
     if (age < 365) return 45;
     return 30;
   }
-  function gasUsd(chain) {
-    var t = { Ethereum: 6, Solana: 0.01, Base: 0.2, Arbitrum: 0.2, Optimism: 0.2, 'zkSync Era': 0.2, Linea: 0.2, Scroll: 0.2, Blast: 0.2, Mode: 0.2, Polygon: 0.05, BSC: 0.3, Binance: 0.3, Avalanche: 0.5, Sui: 0.05, Aptos: 0.05, Sei: 0.05, 'Hyperliquid L1': 0.05, Monad: 0.05, Bitcoin: 2, Plasma: 0.2, 'Robinhood Chain': 0.2, Fraxtal: 0.2, Berachain: 0.2, Unichain: 0.2 };
-    return t[chain] === undefined ? 2 : t[chain];
+  var CHAIN_FEES = [
+    ['Ethereum', 6], ['Bitcoin', 2], ['Avalanche', 0.5], ['BSC', 0.3], ['Binance', 0.3],
+    ['Base', 0.2], ['Arbitrum', 0.2], ['Optimism', 0.2], ['zkSync Era', 0.2], ['Linea', 0.2],
+    ['Scroll', 0.2], ['Blast', 0.2], ['Mode', 0.2], ['Plasma', 0.2], ['Robinhood Chain', 0.2],
+    ['Fraxtal', 0.2], ['Berachain', 0.2], ['Unichain', 0.2],
+    ['Polygon', 0.05], ['Sui', 0.05], ['Aptos', 0.05], ['Sei', 0.05], ['Hyperliquid L1', 0.05], ['Monad', 0.05],
+    ['Solana', 0.01]
+  ];
+  function feeUsd(chain) {
+    for (var i = 0; i < CHAIN_FEES.length; i++) {
+      if (CHAIN_FEES[i][0] === chain) return CHAIN_FEES[i][1];
+    }
+    return 2;
   }
-  function gasText(chain) {
-    var g = gasUsd(chain);
-    if (g < 0.1) return 'under $0.10 of gas';
-    if (g < 1) return 'about $' + g.toFixed(2) + ' of gas';
-    return 'about $' + g + ' of gas';
+  function feeWords(chain) {
+    var fee = feeUsd(chain);
+    if (fee < 0.1) return 'under $0.10 in fees';
+    if (fee < 1) return 'about $' + fee.toFixed(2) + ' in fees';
+    return 'about $' + fee + ' in fees';
   }
-  function actionFor(p, capital, chain) {
+  var CATEGORY_MOVES = [
+    { keys: ['lend', 'cdp', 'collateral'],
+      act: function (name, amount, chain) { return 'Lend $' + amount + ' of USDC through ' + name + ' on ' + chain + ' and leave the supply working.'; },
+      weekly: 'Borrow a little against the supply, then pay it back before the week is out.' },
+    { keys: ['dex', 'yield', 'leveraged farm'],
+      act: function (name, amount, chain) { return 'Add $' + amount + ' of liquidity to the main ' + name + ' pool on ' + chain + ' and leave it earning.'; },
+      weekly: 'Swap a small amount through the pool, then put it back into the position.' },
+    { keys: ['bridge'],
+      act: function (name, amount, chain) { return 'Move $' + amount + ' of USDC onto ' + chain + ' with ' + name + ', then put the bridged funds to work in its app.'; },
+      weekly: 'Bridge a small amount back or across again, so the route stays active.' },
+    { keys: ['staking', 'restak'],
+      act: function (name, amount, chain) { return "Stake $" + amount + " of the chain's staking asset through " + name + ' and hold on to the receipt.'; },
+      weekly: 'Restake the rewards, or top up the stake by a small amount.' },
+    { keys: ['perpetual', 'derivative'],
+      act: function (name, amount, chain) { return 'Put $' + amount + ' of USDC down as margin on ' + name + ' and open a single small hedge.'; },
+      weekly: 'Close the hedge and open a fresh small one, leaving the margin where it is.' },
+    { keys: ['prediction'],
+      act: function (name, amount, chain) { return 'Back a market on ' + name + ' with $' + amount + ' and let the position run.'; },
+      weekly: 'Take one small market position and settle it before the week ends.' },
+    { keys: ['curator', 'allocator', 'risk'],
+      act: function (name, amount, chain) { return 'Place $' + amount + ' into a ' + name + ' vault on ' + chain + ' and keep the vault shares.'; },
+      weekly: 'Add a small top-up to the vault, or vote on its newest proposal.' },
+    { keys: ['stable'],
+      act: function (name, amount, chain) { return 'Mint or hold $' + amount + ' of the stable asset through ' + name + ' on ' + chain + '.'; },
+      weekly: 'Mint a little more of the asset and keep it next to the main position.' },
+    { keys: ['rwa'],
+      act: function (name, amount, chain) { return 'Mint $' + amount + " of the protocol's yield-bearing asset on " + chain + ' and hold it.'; },
+      weekly: 'Mint a little more of the asset and keep it next to the main position.' },
+    { keys: ['insurance'],
+      act: function (name, amount, chain) { return 'Buy $' + amount + ' of cover from ' + name + ' on ' + chain + ' and keep the policy live.'; },
+      weekly: 'Check the policy, and if a claim window opens, file it through the official page.' },
+    { keys: [],
+      act: function (name, amount, chain) { return 'Put $' + amount + ' of USDC into ' + name + ' on ' + chain + ' and leave the position open.'; },
+      weekly: 'Do one qualifying action, like a deposit, a borrow, a swap or a vote.' }
+  ];
+  function movesFor(p) {
     var c = (p.category || '').toLowerCase();
-    var name = p.name;
-    if (c.indexOf('lend') >= 0 || c.indexOf('cdp') >= 0 || c.indexOf('collateral') >= 0) return 'Supply $' + capital + ' of USDC to ' + name + ' on ' + chain + ' and keep the position open.';
-    if (c.indexOf('dex') >= 0 || c.indexOf('yield') >= 0 || c.indexOf('leveraged farm') >= 0) return 'Provide $' + capital + ' of liquidity to ' + name + "'s main pool on " + chain + ' and keep the position open.';
-    if (c.indexOf('bridge') >= 0) return 'Bridge $' + capital + ' of USDC to ' + chain + ' through ' + name + ' and use the bridged funds in its app.';
-    if (c.indexOf('staking') >= 0 || c.indexOf('restak') >= 0) return "Stake $" + capital + " of the chain's staking asset through " + name + ' and keep the receipt.';
-    if (c.indexOf('perpetual') >= 0 || c.indexOf('derivative') >= 0) return 'Deposit $' + capital + ' of USDC as margin on ' + name + ' and open one small hedge.';
-    if (c.indexOf('prediction') >= 0) return 'Fund $' + capital + ' and place one market position on ' + name + '.';
-    if (c.indexOf('curator') >= 0 || c.indexOf('allocator') >= 0 || c.indexOf('risk') >= 0) return 'Deposit $' + capital + ' into a ' + name + ' vault on ' + chain + ' and keep the shares.';
-    if (c.indexOf('stable') >= 0) return 'Mint or deposit $' + capital + ' of the stable asset through ' + name + ' on ' + chain + '.';
-    if (c.indexOf('rwa') >= 0) return "Mint $" + capital + " of the protocol's yield asset on " + chain + ' and hold it.';
-    if (c.indexOf('insurance') >= 0) return 'Buy $' + capital + ' of cover from ' + name + ' on ' + chain + ' and keep the policy.';
-    return 'Deposit $' + capital + ' of USDC into ' + name + ' on ' + chain + ' and keep the position open.';
-  }
-  function weeklyFor(p) {
-    var c = (p.category || '').toLowerCase();
-    if (c.indexOf('lend') >= 0 || c.indexOf('cdp') >= 0 || c.indexOf('collateral') >= 0) return 'Borrow a small amount against the supply, then repay it the same week.';
-    if (c.indexOf('dex') >= 0 || c.indexOf('yield') >= 0 || c.indexOf('leveraged farm') >= 0) return 'Swap a small amount through the pool, then add it back to the position.';
-    if (c.indexOf('perpetual') >= 0 || c.indexOf('derivative') >= 0) return 'Open and close one small hedge, keeping the margin untouched.';
-    if (c.indexOf('prediction') >= 0) return 'Place one small market position and settle it before the week ends.';
-    if (c.indexOf('curator') >= 0 || c.indexOf('allocator') >= 0 || c.indexOf('risk') >= 0) return 'Top up the vault with a small deposit, or vote on its latest proposal.';
-    if (c.indexOf('rwa') >= 0 || c.indexOf('stable') >= 0) return 'Mint a small amount of the asset, then hold it beside the main position.';
-    return 'Make one qualifying action, such as a deposit, a borrow, a swap or a vote.';
+    for (var i = 0; i < CATEGORY_MOVES.length; i++) {
+      var keys = CATEGORY_MOVES[i].keys;
+      for (var j = 0; j < keys.length; j++) {
+        if (c.indexOf(keys[j]) >= 0) return CATEGORY_MOVES[i];
+      }
+    }
+    return CATEGORY_MOVES[CATEGORY_MOVES.length - 1];
   }
   function stepText(step) {
     var s = step.text + ' Cost: ' + step.cost + '. Time: ' + step.time + '.';
@@ -116,25 +154,26 @@
     return s;
   }
   function farmSteps(p) {
-    var chain = chainOf(p);
-    var capital = capitalFor(p);
-    var hold = holdDaysFor(p.age_days);
+    var chain = homeChain(p);
+    var amount = positionSize(p);
+    var hold = qualifyingDays(p.age_days);
+    var moves = movesFor(p);
     var second = p.chains && p.chains.length > 1 ? p.chains[1] : null;
+    var small = Math.max(25, Math.round(amount / 4));
     var steps = [
-      { text: 'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.', cost: 'under $3 of gas for the first transaction', time: '5 minutes' },
-      { text: actionFor(p, capital, chain), cost: '$' + capital + ' of capital and ' + gasText(chain), time: '15 minutes to set up' }
+      { text: 'Start with a fresh wallet that only holds the funds you mean to farm, and store its seed phrase somewhere offline.', cost: 'under $3 in fees for the first transaction', time: '5 minutes' },
+      { text: moves.act(p.name, amount, chain), cost: '$' + amount + ' of capital and ' + feeWords(chain), time: '15 minutes to set up' }
     ];
     if (second) {
-      var small = Math.max(25, Math.round(capital / 4));
-      steps.push({ text: 'Repeat a smaller $' + small + ' position on ' + second + ", the protocol's second chain, so the activity is seen there too.", cost: '$' + small + ' of capital and ' + gasText(second), time: '10 minutes to set up' });
+      steps.push({ text: 'Open a smaller $' + small + ' position on ' + second + ", the protocol's second chain, so the activity shows up there as well.", cost: '$' + small + ' of capital and ' + feeWords(second), time: '10 minutes to set up' });
     } else {
-      steps.push({ text: 'Make a second qualifying action on ' + chain + ', such as a swap or a vote, so the wallet shows more than one interaction.', cost: gasText(chain), time: '10 minutes' });
+      steps.push({ text: 'Do a second qualifying action on ' + chain + ', a swap or a vote, so the wallet shows more than a single interaction.', cost: feeWords(chain), time: '10 minutes' });
     }
     steps.push(
-      { text: 'Once a week: ' + weeklyFor(p), cost: gasText(chain) + ' a week', time: '10 minutes a week' },
-      { text: 'Hold the position for at least ' + hold + ' days so the activity is counted in more than one snapshot.', cost: 'the $' + capital + ' stays in the position', time: hold + ' days' },
-      { text: "Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.", cost: 'no fee to check, and never pay to claim', time: '10 minutes' },
-      { text: 'Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.', cost: 'nothing but the log', time: '5 minutes' }
+      { text: 'Every week: ' + moves.weekly, cost: feeWords(chain) + ' a week', time: '10 minutes a week' },
+      { text: 'Leave the position open for at least ' + hold + ' days, so the activity lands in more than one snapshot.', cost: 'the $' + amount + ' stays in the position', time: hold + ' days' },
+      { text: "Before withdrawing, open the protocol's own points or rewards page and claim only through the link it publishes.", cost: 'no fee to check, and never pay to claim', time: '10 minutes' },
+      { text: 'Keep a farm log with the wallet, the dates and every transaction, so the position can be repeated or unwound.', cost: 'nothing but the log', time: '5 minutes' }
     );
     return steps.map(stepText);
   }
